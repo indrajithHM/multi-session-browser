@@ -1,693 +1,947 @@
-import {
-  useState, useRef, useCallback, useEffect, useReducer, DragEvent
-} from 'react';
 import Head from 'next/head';
-import s from './index.module.css';
+import {
+  useReducer, useState, useRef, useEffect, useCallback, type RefObject
+} from 'react';
 
-// ─── Types ───────────────────────────────────────────────────────────────────
+// ─── Types ────────────────────────────────────────────────────────────────────
 
-type LoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
-type Layout = 'tabs' | 'grid' | 'side-by-side';
+type LoadStatus = 'newtab' | 'loading' | 'ready' | 'error';
 
 interface Session {
-  id: string;           // stable internal id
-  sessionId: string;    // unique session token (for proxy + storage isolation)
-  name: string;         // user-editable display name
+  id: string;
+  name: string;
   color: string;
-  targetUrl: string;    // original URL
-  proxyUrl: string;     // current proxied URL (may change on navigation)
-  currentUrl: string;   // live URL as navigated inside iframe
+  url: string;           // actual URL shown
+  proxyUrl: string;      // /api/proxy?url=... OR url directly
+  displayUrl: string;
+  favicon: string;
   status: LoadStatus;
+  useProxy: boolean;     // whether we're routing through proxy
   pinned: boolean;
   createdAt: number;
-}
-
-interface State {
-  sessions: Session[];
-  activeId: string | null;
-  layout: Layout;
-  addressInput: string;
-  spawnCount: number;
-  draggingId: string | null;
-  dragOverId: string | null;
+  addressBar: string;    // what's typed in the per-session address bar
 }
 
 type Action =
-  | { type: 'SET_ADDRESS'; value: string }
-  | { type: 'SET_SPAWN_COUNT'; value: number }
-  | { type: 'SET_LAYOUT'; value: Layout }
-  | { type: 'SET_ACTIVE'; id: string }
-  | { type: 'LAUNCH'; sessions: Session[] }
-  | { type: 'ADD_SESSION'; session: Session }
-  | { type: 'CLOSE'; id: string }
+  | { type: 'ADD';       sessions: Session[] }
+  | { type: 'ADD_ONE';   session: Session }
+  | { type: 'CLOSE';     id: string }
   | { type: 'CLOSE_ALL' }
-  | { type: 'REFRESH'; id: string }
-  | { type: 'RENAME'; id: string; name: string }
-  | { type: 'PIN'; id: string }
-  | { type: 'SET_STATUS'; id: string; status: LoadStatus }
-  | { type: 'SET_CURRENT_URL'; id: string; url: string }
-  | { type: 'DUPLICATE'; id: string; newSession: Session }
-  | { type: 'REORDER'; fromId: string; toId: string }
-  | { type: 'DRAG_START'; id: string }
-  | { type: 'DRAG_OVER'; id: string | null }
-  | { type: 'DRAG_END' };
+  | { type: 'ACTIVE';    id: string }
+  | { type: 'STATUS';    id: string; s: LoadStatus }
+  | { type: 'NAVIGATE';  id: string; url: string; useProxy: boolean }
+  | { type: 'RENAME';    id: string; name: string }
+  | { type: 'PIN';       id: string }
+  | { type: 'ADDRESS';   id: string; val: string }
+  | { type: 'PROXY_URL'; id: string; url: string };
 
-// ─── Constants ───────────────────────────────────────────────────────────────
-
-const COLORS = [
-  '#5b5bf6', '#00e5c0', '#ff9f43', '#ff4757',
-  '#a29bfe', '#fd79a8', '#26de81', '#fdcb6e',
-  '#74b9ff', '#e17055', '#00cec9', '#d63031',
-];
-
-const DEFAULT_NAMES = [
-  'Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon',
-  'Zeta', 'Eta', 'Theta', 'Iota', 'Kappa',
-  'Lambda', 'Mu',
-];
-
-let _counter = 0;
-const uid = () => `s${++_counter}_${Math.random().toString(36).slice(2, 7)}`;
-
-function makeSessionId() {
-  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+interface BrowserState {
+  sessions: Session[];
+  activeId: string | null;
 }
 
-function normalizeUrl(input: string): string {
-  const t = input.trim();
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+const COLORS = [
+  '#6366f1','#06b6d4','#f59e0b','#ef4444',
+  '#8b5cf6','#ec4899','#10b981','#f97316',
+  '#3b82f6','#84cc16','#14b8a6','#a855f7',
+  '#e11d48','#0ea5e9','#d97706','#7c3aed',
+];
+
+const NAMES = [
+  'Alpha','Beta','Gamma','Delta','Epsilon','Zeta',
+  'Eta','Theta','Iota','Kappa','Lambda','Mu',
+  'Nu','Xi','Pi','Sigma','Tau','Omega',
+];
+
+const QUICK_LINKS = [
+  { label:'YouTube',     url:'https://youtube.com',         icon:'▶️',  cat:'video'   },
+  { label:'Google',      url:'https://google.com',           icon:'🔍',  cat:'search'  },
+  { label:'Instagram',   url:'https://instagram.com',        icon:'📸',  cat:'social'  },
+  { label:'X / Twitter', url:'https://x.com',               icon:'𝕏',   cat:'social'  },
+  { label:'Reddit',      url:'https://reddit.com',           icon:'🤖',  cat:'social'  },
+  { label:'WhatsApp',    url:'https://web.whatsapp.com',     icon:'💬',  cat:'chat'    },
+  { label:'Gmail',       url:'https://mail.google.com',      icon:'✉️',  cat:'work'    },
+  { label:'Netflix',     url:'https://netflix.com',          icon:'🎬',  cat:'video'   },
+  { label:'GitHub',      url:'https://github.com',           icon:'🐙',  cat:'work'    },
+  { label:'Maps',        url:'https://maps.google.com',      icon:'🗺️',  cat:'utility' },
+  { label:'Wikipedia',   url:'https://wikipedia.org',        icon:'📖',  cat:'learn'   },
+  { label:'Amazon',      url:'https://amazon.com',           icon:'📦',  cat:'shop'    },
+];
+
+let _n = 0;
+const uid = () => `s${++_n}_${Math.random().toString(36).slice(2,6)}`;
+
+function pretty(url: string): string {
+  try {
+    const u = new URL(url);
+    const path = u.pathname !== '/' ? u.pathname.slice(0,28) : '';
+    return u.hostname.replace(/^www\./,'') + path;
+  } catch { return url.slice(0, 40); }
+}
+
+function normalize(raw: string): string {
+  const t = raw.trim();
   if (!t) return '';
   if (/^https?:\/\//i.test(t)) return t;
   if (t.includes('.') && !t.includes(' ')) return `https://${t}`;
   return `https://www.google.com/search?q=${encodeURIComponent(t)}`;
 }
 
-function buildProxyUrl(targetUrl: string, sessionId: string, sessionName: string): string {
-  return `/api/proxy?url=${encodeURIComponent(targetUrl)}&session=${encodeURIComponent(sessionId)}&sname=${encodeURIComponent(sessionName)}`;
+function faviconFor(url: string): string {
+  try { return `https://www.google.com/s2/favicons?domain=${new URL(url).hostname}&sz=32`; }
+  catch { return ''; }
 }
 
-function createSession(targetUrl: string, index: number, nameOverride?: string): Session {
-  const id = uid();
-  const sessionId = makeSessionId();
-  const name = nameOverride || DEFAULT_NAMES[index % DEFAULT_NAMES.length];
-  const color = COLORS[index % COLORS.length];
+function proxyUrl(url: string): string {
+  return `/api/proxy?url=${encodeURIComponent(url)}`;
+}
+
+function makeSession(url: string, idx: number, name?: string, useProxy = false): Session {
+  const norm = url ? normalize(url) : '';
+  const isNew = !norm;
   return {
-    id, sessionId, name, color,
-    targetUrl,
-    proxyUrl: buildProxyUrl(targetUrl, sessionId, name),
-    currentUrl: targetUrl,
-    status: 'loading',
+    id: uid(),
+    name: name ?? NAMES[idx % NAMES.length],
+    color: COLORS[idx % COLORS.length],
+    url: norm,
+    proxyUrl: norm ? (useProxy ? proxyUrl(norm) : norm) : '',
+    displayUrl: norm ? pretty(norm) : 'New Tab',
+    favicon: norm ? faviconFor(norm) : '',
+    status: isNew ? 'newtab' : 'loading',
+    useProxy,
     pinned: false,
     createdAt: Date.now(),
+    addressBar: norm,
   };
 }
 
-// ─── Reducer ─────────────────────────────────────────────────────────────────
+// ─── Reducer ──────────────────────────────────────────────────────────────────
 
-function reducer(state: State, action: Action): State {
+function reducer(state: BrowserState, action: Action): BrowserState {
   switch (action.type) {
-    case 'SET_ADDRESS': return { ...state, addressInput: action.value };
-    case 'SET_SPAWN_COUNT': return { ...state, spawnCount: action.value };
-    case 'SET_LAYOUT': return { ...state, layout: action.value };
-    case 'SET_ACTIVE': return { ...state, activeId: action.id };
 
-    case 'LAUNCH':
-      return {
-        ...state,
-        sessions: action.sessions,
-        activeId: action.sessions[0]?.id ?? null,
-      };
+    case 'ADD':
+      return { sessions:[...state.sessions,...action.sessions], activeId: action.sessions[0]?.id ?? state.activeId };
 
-    case 'ADD_SESSION': {
-      const sessions = [...state.sessions, action.session];
-      return { ...state, sessions, activeId: action.session.id };
-    }
+    case 'ADD_ONE':
+      return { sessions:[...state.sessions, action.session], activeId: action.session.id };
 
     case 'CLOSE': {
-      if (state.sessions.find(s => s.id === action.id)?.pinned) return state;
-      const sessions = state.sessions.filter(s => s.id !== action.id);
-      let activeId = state.activeId;
-      if (activeId === action.id) {
-        const idx = state.sessions.findIndex(s => s.id === action.id);
-        activeId = sessions[Math.min(idx, sessions.length - 1)]?.id ?? null;
-      }
-      return { ...state, sessions, activeId };
+      if (state.sessions.find(s=>s.id===action.id)?.pinned) return state;
+      const rest = state.sessions.filter(s=>s.id!==action.id);
+      const idx  = state.sessions.findIndex(s=>s.id===action.id);
+      return { sessions: rest, activeId: state.activeId===action.id ? (rest[Math.min(idx,rest.length-1)]?.id??null) : state.activeId };
     }
 
-    case 'CLOSE_ALL': {
-      const pinned = state.sessions.filter(s => s.pinned);
-      return { ...state, sessions: pinned, activeId: pinned[0]?.id ?? null };
-    }
+    case 'CLOSE_ALL':
+      return { sessions: state.sessions.filter(s=>s.pinned), activeId: state.sessions.find(s=>s.pinned)?.id??null };
 
-    case 'REFRESH': {
+    case 'ACTIVE':
+      return { ...state, activeId: action.id };
+
+    case 'STATUS':
+      return { ...state, sessions: state.sessions.map(s=>s.id===action.id?{...s,status:action.s}:s) };
+
+    case 'NAVIGATE': {
+      const norm = normalize(action.url);
+      const px   = action.useProxy ? proxyUrl(norm) : norm;
       return {
         ...state,
-        sessions: state.sessions.map(s =>
-          s.id === action.id
-            ? { ...s, status: 'loading', proxyUrl: buildProxyUrl(s.targetUrl, s.sessionId, s.name) + `&_t=${Date.now()}` }
-            : s
+        sessions: state.sessions.map(s=>s.id===action.id
+          ? {...s, url:norm, proxyUrl:px, displayUrl:pretty(norm), favicon:faviconFor(norm),
+              useProxy:action.useProxy, status:'loading', addressBar:norm}
+          : s
         ),
       };
     }
 
-    case 'RENAME': {
-      return {
-        ...state,
-        sessions: state.sessions.map(s =>
-          s.id === action.id
-            ? { ...s, name: action.name, proxyUrl: buildProxyUrl(s.targetUrl, s.sessionId, action.name) }
-            : s
-        ),
-      };
+    case 'RENAME':
+      return { ...state, sessions: state.sessions.map(s=>s.id===action.id?{...s,name:action.name}:s) };
+
+    case 'PIN':
+      return { ...state, sessions: state.sessions.map(s=>s.id===action.id?{...s,pinned:!s.pinned}:s) };
+
+    case 'ADDRESS':
+      return { ...state, sessions: state.sessions.map(s=>s.id===action.id?{...s,addressBar:action.val}:s) };
+
+    case 'PROXY_URL': {
+      // update displayUrl when proxy reports actual navigated URL
+      const norm = action.url;
+      return { ...state, sessions: state.sessions.map(s=>s.id===action.id?{...s,displayUrl:pretty(norm),addressBar:norm}:s) };
     }
-
-    case 'PIN': {
-      return {
-        ...state,
-        sessions: state.sessions.map(s =>
-          s.id === action.id ? { ...s, pinned: !s.pinned } : s
-        ),
-      };
-    }
-
-    case 'SET_STATUS':
-      return {
-        ...state,
-        sessions: state.sessions.map(s =>
-          s.id === action.id ? { ...s, status: action.status } : s
-        ),
-      };
-
-    case 'SET_CURRENT_URL':
-      return {
-        ...state,
-        sessions: state.sessions.map(s =>
-          s.id === action.id ? { ...s, currentUrl: action.url } : s
-        ),
-      };
-
-    case 'DUPLICATE': {
-      const idx = state.sessions.findIndex(s => s.id === action.id);
-      const sessions = [...state.sessions];
-      sessions.splice(idx + 1, 0, action.newSession);
-      return { ...state, sessions, activeId: action.newSession.id };
-    }
-
-    case 'REORDER': {
-      const sessions = [...state.sessions];
-      const fromIdx = sessions.findIndex(s => s.id === action.fromId);
-      const toIdx = sessions.findIndex(s => s.id === action.toId);
-      if (fromIdx < 0 || toIdx < 0) return state;
-      const [moved] = sessions.splice(fromIdx, 1);
-      sessions.splice(toIdx, 0, moved);
-      return { ...state, sessions };
-    }
-
-    case 'DRAG_START': return { ...state, draggingId: action.id };
-    case 'DRAG_OVER': return { ...state, dragOverId: action.id };
-    case 'DRAG_END': return { ...state, draggingId: null, dragOverId: null };
 
     default: return state;
   }
 }
 
-const initState: State = {
-  sessions: [],
-  activeId: null,
-  layout: 'tabs',
-  addressInput: 'https://example.com',
-  spawnCount: 3,
-  draggingId: null,
-  dragOverId: null,
-};
-
-// ─── Component ───────────────────────────────────────────────────────────────
+// ─── Component ────────────────────────────────────────────────────────────────
 
 export default function Browser() {
-  const [state, dispatch] = useReducer(reducer, initState);
-  const iframeRefs = useRef<Record<string, HTMLIFrameElement | null>>({});
-  const renamingRef = useRef<HTMLInputElement>(null);
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [state, dispatch] = useReducer(reducer, { sessions:[], activeId:null });
+  const [globalInput, setGlobalInput] = useState('');
+  const [spawnCount, setSpawnCount]   = useState(2);
+  const [showLauncher, setShowLauncher] = useState(false);
+  const [showDrawer, setShowDrawer]   = useState(false);
+  const [renamingId, setRenamingId]   = useState<string|null>(null);
+  const [renameVal, setRenameVal]     = useState('');
+  const [isMobile, setIsMobile]       = useState(false);
+  const [contextMenu, setContextMenu] = useState<{id:string;x:number;y:number}|null>(null);
 
-  const { sessions, activeId, layout, addressInput, spawnCount } = state;
-  const activeSession = sessions.find(s => s.id === activeId);
+  const iframeRefs  = useRef<Record<string,HTMLIFrameElement|null>>({});
+  const renameRef   = useRef<HTMLInputElement>(null);
+  const globalRef   = useRef<HTMLInputElement>(null);
 
-  // Listen for navigation messages from iframes
-  useEffect(() => {
-    const handler = (e: MessageEvent) => {
-      if (e.data?.type === 'ms-nav') {
-        dispatch({ type: 'SET_CURRENT_URL', id: '', url: e.data.url });
-        // find session by sessionId
-        dispatch({ type: 'SET_CURRENT_URL', id: e.data.sessionId, url: e.data.url });
+  const { sessions, activeId } = state;
+  const active = sessions.find(s=>s.id===activeId);
+
+  // ── Effects ────────────────────────────────────────────────────────────────
+
+  useEffect(()=>{
+    const check = ()=>setIsMobile(window.innerWidth<700);
+    check(); window.addEventListener('resize',check);
+    return ()=>window.removeEventListener('resize',check);
+  },[]);
+
+  useEffect(()=>{
+    if(renamingId) setTimeout(()=>renameRef.current?.select(),40);
+  },[renamingId]);
+
+  // Close context menu on any click
+  useEffect(()=>{
+    if(!contextMenu) return;
+    const close = ()=>setContextMenu(null);
+    window.addEventListener('click',close);
+    return ()=>window.removeEventListener('click',close);
+  },[contextMenu]);
+
+  // Listen to proxy page URL change messages
+  useEffect(()=>{
+    const handler = (e:MessageEvent)=>{
+      if(e.data?.type==='PROXY_URL') {
+        // find which session this iframe belongs to
+        for(const [id,ref] of Object.entries(iframeRefs.current)) {
+          try {
+            if(ref?.contentWindow===e.source) {
+              dispatch({type:'PROXY_URL',id,url:e.data.url});
+              break;
+            }
+          } catch {}
+        }
       }
     };
-    window.addEventListener('message', handler);
-    return () => window.removeEventListener('message', handler);
-  }, []);
+    window.addEventListener('message',handler);
+    return ()=>window.removeEventListener('message',handler);
+  },[]);
 
-  // Close context menu on outside click
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    window.addEventListener('click', close);
-    return () => window.removeEventListener('click', close);
-  }, [contextMenu]);
+  // ── Actions ────────────────────────────────────────────────────────────────
 
-  const launch = useCallback((url: string, count: number) => {
-    const normalized = normalizeUrl(url);
-    if (!normalized) return;
-    const newSessions = Array.from({ length: count }, (_, i) => createSession(normalized, i));
-    dispatch({ type: 'LAUNCH', sessions: newSessions });
-  }, []);
+  const addNewTab = useCallback(()=>{
+    const sess = makeSession('', sessions.length);
+    dispatch({type:'ADD_ONE', session: sess});
+    setShowDrawer(false);
+    setShowLauncher(false);
+  },[sessions.length]);
 
-  useEffect(() => {
-    launch('https://example.com', 3);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const openUrl = useCallback((url:string, count:number, useProxy=false)=>{
+    const newSessions = Array.from({length:count},(_,i)=>
+      makeSession(url, sessions.length+i, undefined, useProxy)
+    );
+    dispatch({type:'ADD', sessions:newSessions});
+    setShowLauncher(false);
+    setShowDrawer(false);
+    setGlobalInput('');
+  },[sessions.length]);
 
-  const handleAddressSubmit = (e: React.FormEvent) => {
+  const navigateSession = useCallback((id:string, raw:string, useProxy=false)=>{
+    const url = normalize(raw);
+    if(!url) return;
+    dispatch({type:'NAVIGATE', id, url, useProxy});
+  },[]);
+
+  const retryWithProxy = useCallback((id:string)=>{
+    const sess = sessions.find(s=>s.id===id);
+    if(!sess) return;
+    dispatch({type:'NAVIGATE', id, url:sess.url, useProxy:true});
+  },[sessions]);
+
+  const handleGlobalSubmit = (e:React.FormEvent)=>{
     e.preventDefault();
-    launch(addressInput, spawnCount);
-  };
-
-  const addSession = () => {
-    const url = normalizeUrl(addressInput) || sessions[0]?.targetUrl;
-    if (!url) return;
-    const session = createSession(url, sessions.length);
-    dispatch({ type: 'ADD_SESSION', session });
-  };
-
-  const duplicateSession = (id: string) => {
-    const original = sessions.find(s => s.id === id);
-    if (!original) return;
-    const idx = sessions.findIndex(s => s.id === id);
-    const dupe = createSession(original.targetUrl, idx + 1, `${original.name} (copy)`);
-    dispatch({ type: 'DUPLICATE', id, newSession: dupe });
-  };
-
-  const startRename = (id: string) => {
-    const sess = sessions.find(s => s.id === id);
-    if (!sess) return;
-    setRenamingId(id);
-    setRenameValue(sess.name);
-    setContextMenu(null);
-    setTimeout(() => renamingRef.current?.select(), 50);
-  };
-
-  const commitRename = () => {
-    if (renamingId && renameValue.trim()) {
-      dispatch({ type: 'RENAME', id: renamingId, name: renameValue.trim() });
+    if(!globalInput.trim()) return;
+    if(sessions.length===0 || showLauncher) {
+      openUrl(globalInput, spawnCount);
+    } else if(activeId) {
+      navigateSession(activeId, globalInput);
+      setGlobalInput('');
     }
+  };
+
+  const handleSessionAddressSubmit = (e:React.FormEvent, id:string)=>{
+    e.preventDefault();
+    const sess = sessions.find(s=>s.id===id);
+    if(!sess) return;
+    navigateSession(id, sess.addressBar, sess.useProxy);
+  };
+
+  const commitRename = ()=>{
+    if(renamingId && renameVal.trim()) dispatch({type:'RENAME',id:renamingId,name:renameVal.trim()});
     setRenamingId(null);
   };
 
-  const openContextMenu = (e: React.MouseEvent, id: string) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setContextMenu({ id, x: e.clientX, y: e.clientY });
+  const startRename = (id:string)=>{
+    const s = sessions.find(s=>s.id===id);
+    if(!s) return;
+    setRenamingId(id); setRenameVal(s.name); setContextMenu(null);
   };
 
-  // Drag & drop
-  const onDragStart = (e: DragEvent, id: string) => {
-    dispatch({ type: 'DRAG_START', id });
-    e.dataTransfer.effectAllowed = 'move';
-  };
-  const onDragOver = (e: DragEvent, id: string) => {
-    e.preventDefault();
-    dispatch({ type: 'DRAG_OVER', id });
-  };
-  const onDrop = (e: DragEvent, id: string) => {
-    e.preventDefault();
-    if (state.draggingId && state.draggingId !== id) {
-      dispatch({ type: 'REORDER', fromId: state.draggingId, toId: id });
-    }
-    dispatch({ type: 'DRAG_END' });
-  };
-  const onDragEnd = () => dispatch({ type: 'DRAG_END' });
+  const loadingCount = sessions.filter(s=>s.status==='loading').length;
 
-  const loadingCount = sessions.filter(s => s.status === 'loading').length;
+  // ── Render ────────────────────────────────────────────────────────────────
 
   return (
     <>
       <Head>
         <title>MultiSession Browser</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+        <meta name="theme-color" content="#0a0a0f"/>
+        <meta name="mobile-web-app-capable" content="yes"/>
+        <meta name="apple-mobile-web-app-capable" content="yes"/>
+        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
       </Head>
 
-      <div className={s.root}>
+      <div className="root">
 
-        {/* ══ TOP BAR ══════════════════════════════════════════════════ */}
-        <header className={s.topBar}>
-          <div className={s.brand}>
-            <div className={s.brandDots}>
-              {COLORS.slice(0, 3).map((c, i) => (
-                <span key={i} style={{ background: c }} />
-              ))}
+        {/* ══ TOPBAR ══════════════════════════════════════════════════════ */}
+        <header className="topbar">
+          {/* Brand */}
+          <div className="brand">
+            <div className="brand-dots">
+              {COLORS.slice(0,3).map((c,i)=><span key={i} style={{background:c}}/>)}
             </div>
-            <span className={s.brandName}>MultiSession</span>
+            {!isMobile && <span className="brand-name">MultiSession</span>}
           </div>
 
-          <form className={s.addressWrap} onSubmit={handleAddressSubmit}>
-            <div className={s.addressBar}>
-              <svg className={s.lockIco} viewBox="0 0 16 16" fill="none">
-                <rect x="3" y="7" width="10" height="8" rx="1.5" stroke="currentColor" strokeWidth="1.4"/>
-                <path d="M5 7V5a3 3 0 016 0v2" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
-              </svg>
+          {/* Global address / search bar */}
+          <form className="global-form" onSubmit={handleGlobalSubmit}>
+            <div className="global-bar">
+              {active?.favicon && !showLauncher
+                // eslint-disable-next-line @next/next/no-img-element
+                ? <img src={active.favicon} className="bar-favicon" alt=""
+                    onError={e=>{(e.target as HTMLImageElement).style.display='none';}}/>
+                : <span className="bar-icon">{showLauncher ? '🔍' : sessions.length===0 ? '🌐' : '🔒'}</span>
+              }
               <input
-                type="text"
-                className={s.addressInput}
-                value={addressInput}
-                onChange={e => dispatch({ type: 'SET_ADDRESS', value: e.target.value })}
-                placeholder="https://example.com  or  search query…"
-                spellCheck={false}
+                ref={globalRef}
+                className="global-input"
+                value={globalInput}
+                onChange={e=>setGlobalInput(e.target.value)}
+                placeholder={
+                  showLauncher ? `URL or search — opens ${spawnCount} sessions…`
+                  : sessions.length===0 ? 'Enter a URL or search to start…'
+                  : active?.displayUrl ?? 'Navigate…'
+                }
+                spellCheck={false} autoCapitalize="off" autoCorrect="off"
+                onFocus={e=>e.target.select()}
               />
-              <button type="submit" className={s.goBtn} title="Load URL in all sessions">
-                <ArrowRight />
-              </button>
+              {globalInput && <button type="button" className="bar-clear" onClick={()=>setGlobalInput('')}>✕</button>}
+              <button type="submit" className="bar-go">→</button>
             </div>
           </form>
 
-          <div className={s.topControls}>
-            {/* Session count */}
-            <div className={s.spawnControl}>
-              <span className={s.spawnLabel}>Sessions</span>
-              <div className={s.stepper}>
-                <button type="button" onClick={() => dispatch({ type: 'SET_SPAWN_COUNT', value: Math.max(1, spawnCount - 1) })}>−</button>
-                <span>{spawnCount}</span>
-                <button type="button" onClick={() => dispatch({ type: 'SET_SPAWN_COUNT', value: Math.min(20, spawnCount + 1) })}>+</button>
-              </div>
-            </div>
-
-            {/* Layout */}
-            <div className={s.layoutGroup}>
-              {(['tabs', 'grid', 'side-by-side'] as Layout[]).map(l => (
-                <button
-                  key={l}
-                  type="button"
-                  className={`${s.layoutBtn} ${layout === l ? s.layoutActive : ''}`}
-                  onClick={() => dispatch({ type: 'SET_LAYOUT', value: l })}
-                  title={l}
-                >
-                  {l === 'tabs' && <IcoTabs />}
-                  {l === 'grid' && <IcoGrid />}
-                  {l === 'side-by-side' && <IcoSplit />}
-                </button>
-              ))}
-            </div>
-
-            <button type="button" className={s.launchBtn} onClick={() => launch(addressInput, spawnCount)}>
-              <IcoLaunch />
-              Launch
+          {/* Right controls */}
+          <div className="topbar-right">
+            <button
+              className={`tb-btn ${showLauncher?'tb-btn-active':''}`}
+              onClick={()=>{setShowLauncher(p=>!p);setShowDrawer(false);}}
+              title="Open multiple sessions"
+            >
+              <IconMulti/>
+              {!isMobile && <span>Multi</span>}
             </button>
+
+            <button
+              className="tb-btn"
+              onClick={addNewTab}
+              title="New tab"
+            >
+              <IconPlus/>
+              {!isMobile && <span>Tab</span>}
+            </button>
+
+            {sessions.length>0 && (
+              <button
+                className={`tb-btn ${showDrawer?'tb-btn-active':''}`}
+                onClick={()=>{setShowDrawer(p=>!p);setShowLauncher(false);}}
+                title="All sessions"
+              >
+                <IconSessions/>
+                <span className="tb-badge">{sessions.length}</span>
+              </button>
+            )}
           </div>
         </header>
 
-        {/* ══ TAB STRIP (tabs layout) ═══════════════════════════════════ */}
-        {layout === 'tabs' && (
-          <div className={s.tabStrip}>
-            <div className={s.tabList}>
-              {sessions.map(sess => (
+        {/* ══ MULTI-LAUNCH PANEL ══════════════════════════════════════════ */}
+        {showLauncher && (
+          <div className="launcher-panel">
+            <div className="lp-inner">
+              <p className="lp-title">Open the same URL in multiple sessions at once</p>
+              <div className="lp-row">
+                <span className="lp-label">Sessions:</span>
+                <div className="stepper">
+                  <button onClick={()=>setSpawnCount(Math.max(1,spawnCount-1))}>−</button>
+                  <span>{spawnCount}</span>
+                  <button onClick={()=>setSpawnCount(Math.min(12,spawnCount+1))}>+</button>
+                </div>
+                <button className="lp-launch" onClick={()=>openUrl(globalInput||'https://google.com',spawnCount)}>
+                  Launch {spawnCount} Sessions
+                </button>
+              </div>
+              <div className="quick-chips">
+                {QUICK_LINKS.map(q=>(
+                  <button key={q.url} className="quick-chip"
+                    onClick={()=>{setGlobalInput(q.url); globalRef.current?.focus();}}>
+                    <span>{q.icon}</span><span>{q.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ══ TAB STRIP ═══════════════════════════════════════════════════ */}
+        {sessions.length>0 && (
+          <div className="tabstrip">
+            <div className="tab-list">
+              {sessions.map(sess=>(
                 <button
                   key={sess.id}
-                  className={`${s.tab} ${activeId === sess.id ? s.tabActive : ''} ${state.draggingId === sess.id ? s.tabDragging : ''} ${state.dragOverId === sess.id && state.draggingId !== sess.id ? s.tabDragOver : ''}`}
-                  style={{ '--tc': sess.color } as React.CSSProperties}
-                  onClick={() => dispatch({ type: 'SET_ACTIVE', id: sess.id })}
-                  onContextMenu={e => openContextMenu(e, sess.id)}
-                  draggable
-                  onDragStart={e => onDragStart(e, sess.id)}
-                  onDragOver={e => onDragOver(e, sess.id)}
-                  onDrop={e => onDrop(e, sess.id)}
-                  onDragEnd={onDragEnd}
+                  className={`tab ${activeId===sess.id?'tab-on':''}`}
+                  style={{'--c':sess.color} as React.CSSProperties}
+                  onClick={()=>dispatch({type:'ACTIVE',id:sess.id})}
+                  onContextMenu={e=>{e.preventDefault();setContextMenu({id:sess.id,x:e.clientX,y:e.clientY});}}
                 >
-                  <span className={s.tabDot} style={{ background: sess.color }} />
+                  {sess.favicon && sess.status!=='newtab'
+                    // eslint-disable-next-line @next/next/no-img-element
+                    ? <img src={sess.favicon} className="tab-favicon" alt=""
+                        onError={e=>{(e.target as HTMLImageElement).style.display='none';}}/>
+                    : <span className="tab-dot" style={{background:sess.color}}/>
+                  }
 
-                  {renamingId === sess.id ? (
-                    <input
-                      ref={renamingRef}
-                      className={s.renameInput}
-                      value={renameValue}
-                      onChange={e => setRenameValue(e.target.value)}
-                      onBlur={commitRename}
-                      onKeyDown={e => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') setRenamingId(null); }}
-                      onClick={e => e.stopPropagation()}
-                    />
-                  ) : (
-                    <span className={s.tabName} onDoubleClick={() => startRename(sess.id)}>
-                      {sess.name}
-                    </span>
-                  )}
+                  {renamingId===sess.id
+                    ? <input ref={renameRef} className="tab-rename" value={renameVal}
+                        onChange={e=>setRenameVal(e.target.value)}
+                        onBlur={commitRename}
+                        onKeyDown={e=>{if(e.key==='Enter')commitRename();if(e.key==='Escape')setRenamingId(null);}}
+                        onClick={e=>e.stopPropagation()}/>
+                    : <span className="tab-label">{sess.name}</span>
+                  }
 
-                  {sess.pinned && <span className={s.pinDot} title="Pinned">📌</span>}
-                  {sess.status === 'loading' && <span className={s.spinnerDot} style={{ borderTopColor: sess.color }} />}
-                  {sess.status === 'error' && <span className={s.errorDot}>!</span>}
+                  {sess.status==='loading' && <span className="tab-spin" style={{borderTopColor:sess.color}}/>}
+                  {sess.pinned && <span className="tab-pin">📌</span>}
 
                   {!sess.pinned && (
-                    <button
-                      className={s.closeBtn}
-                      onClick={e => { e.stopPropagation(); dispatch({ type: 'CLOSE', id: sess.id }); }}
-                      title="Close session"
-                    >×</button>
+                    <button className="tab-x"
+                      onClick={e=>{e.stopPropagation();dispatch({type:'CLOSE',id:sess.id});}}>
+                      ✕
+                    </button>
                   )}
                 </button>
               ))}
 
-              <button className={s.addTabBtn} onClick={addSession} title="Add session">
-                <IcoPlus />
-              </button>
-
-              {sessions.length > 1 && (
-                <button className={s.closeAllBtn} onClick={() => dispatch({ type: 'CLOSE_ALL' })} title="Close all unpinned">
-                  Clear
-                </button>
-              )}
+              {/* New tab button */}
+              <button className="tab-new" onClick={addNewTab} title="New tab">+</button>
             </div>
 
-            {/* Active session info bar */}
-            {activeSession && (
-              <div className={s.sessionInfo}>
-                <span
-                  className={s.sessionBadge}
-                  style={{ background: activeSession.color + '18', borderColor: activeSession.color + '55', color: activeSession.color }}
-                >
-                  {activeSession.name}
-                </span>
-                <span className={s.currentUrl} title={activeSession.currentUrl}>
-                  {truncateUrl(activeSession.currentUrl, 60)}
-                </span>
-                <button
-                  className={s.refreshIco}
-                  onClick={() => dispatch({ type: 'REFRESH', id: activeSession.id })}
-                  title="Refresh"
-                >
-                  <IcoRefresh />
-                </button>
-                <button
-                  className={s.refreshIco}
-                  onClick={() => window.open(activeSession.targetUrl, '_blank')}
-                  title="Open in new tab"
-                >
-                  <IcoExternal />
-                </button>
-              </div>
+            {/* Loading progress line */}
+            {loadingCount>0 && (
+              <div className="tab-progress" style={{background:active?.color??'var(--accent)'}}/>
             )}
           </div>
         )}
 
-        {/* ══ VIEWPORT ══════════════════════════════════════════════════ */}
-        <main className={`${s.viewport} ${s[layout.replace('-', '_') as keyof typeof s]}`}>
-          {sessions.length === 0 && <EmptyState />}
-
-          {sessions.map(sess => (
-            <div
-              key={sess.id}
-              className={`${s.frame} ${layout === 'tabs' && activeId !== sess.id ? s.hidden : ''}`}
-              style={{ '--tc': sess.color } as React.CSSProperties}
-            >
-              {/* Frame chrome for grid/side-by-side */}
-              {layout !== 'tabs' && (
-                <div className={s.frameChrome}>
-                  <div className={s.frameChromeLeft}>
-                    <span className={s.frameDot} style={{ background: sess.color }} />
-                    {renamingId === sess.id ? (
-                      <input
-                        ref={renamingRef}
-                        className={s.renameInput}
-                        style={{ color: sess.color }}
-                        value={renameValue}
-                        onChange={e => setRenameValue(e.target.value)}
-                        onBlur={commitRename}
-                        onKeyDown={e => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') setRenamingId(null); }}
-                      />
-                    ) : (
-                      <span
-                        className={s.frameName}
-                        style={{ color: sess.color }}
-                        onDoubleClick={() => startRename(sess.id)}
-                        title="Double-click to rename"
-                      >
-                        {sess.name}
-                      </span>
-                    )}
-                    <span className={s.frameUrl} title={sess.currentUrl}>{truncateUrl(sess.currentUrl, 40)}</span>
+        {/* ══ SESSION DRAWER ══════════════════════════════════════════════ */}
+        {showDrawer && (
+          <div className="drawer">
+            <div className="drawer-head">
+              <span className="drawer-title">{sessions.length} Sessions</span>
+              <div style={{display:'flex',gap:6,alignItems:'center'}}>
+                <button className="drawer-close-all"
+                  onClick={()=>{dispatch({type:'CLOSE_ALL'});setShowDrawer(false);}}>
+                  Close All
+                </button>
+                <button className="drawer-x" onClick={()=>setShowDrawer(false)}>✕</button>
+              </div>
+            </div>
+            <div className="drawer-body">
+              {sessions.map(sess=>(
+                <div key={sess.id}
+                  className={`drawer-row ${activeId===sess.id?'drawer-row-on':''}`}
+                  style={{borderLeftColor:sess.color}}
+                  onClick={()=>{dispatch({type:'ACTIVE',id:sess.id});setShowDrawer(false);}}>
+                  <div className="drawer-row-left">
+                    <span className="drawer-dot" style={{background:sess.color}}/>
+                    <div className="drawer-info">
+                      <span className="drawer-name" style={{color:sess.color}}>{sess.name}</span>
+                      <span className="drawer-url">{sess.displayUrl}</span>
+                    </div>
                   </div>
-                  <div className={s.frameChromeRight}>
-                    {sess.status === 'loading' && <span className={s.loadingChip}>Loading</span>}
-                    {sess.status === 'error' && <span className={s.errorChip}>Error</span>}
-                    <button className={s.chromBtn} onClick={() => dispatch({ type: 'REFRESH', id: sess.id })} title="Refresh"><IcoRefresh /></button>
-                    <button className={s.chromBtn} onClick={() => window.open(sess.targetUrl, '_blank')} title="Open externally"><IcoExternal /></button>
-                    <button className={s.chromBtn} onClick={e => openContextMenu(e, sess.id)} title="More"><IcoDots /></button>
+                  <div className="drawer-row-right" onClick={e=>e.stopPropagation()}>
+                    {sess.status==='loading' && <span className="drawer-spin" style={{borderTopColor:sess.color}}/>}
+                    <button className="dr-btn" onClick={()=>startRename(sess.id)} title="Rename">✎</button>
+                    <button className="dr-btn" onClick={()=>dispatch({type:'PIN',id:sess.id})}>{sess.pinned?'📌':'☆'}</button>
                     {!sess.pinned && (
-                      <button className={s.chromBtn} onClick={() => dispatch({ type: 'CLOSE', id: sess.id })} title="Close">×</button>
+                      <button className="dr-btn dr-btn-danger"
+                        onClick={()=>dispatch({type:'CLOSE',id:sess.id})}>✕</button>
                     )}
                   </div>
                 </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ══ MAIN VIEWPORT ═══════════════════════════════════════════════ */}
+        <main className="viewport">
+
+          {/* No sessions yet */}
+          {sessions.length===0 && (
+            <HomeScreen onLaunch={openUrl} onNewTab={addNewTab} setInput={setGlobalInput} focusInput={()=>globalRef.current?.focus()}/>
+          )}
+
+          {/* Session frames */}
+          {sessions.map(sess=>(
+            <div key={sess.id} className="frame" style={{display:sess.id===activeId?'flex':'none'}}>
+
+              {/* ── Per-session address bar ── */}
+              <div className="session-bar" style={{borderBottomColor: sess.color+'44'}}>
+                <button className="sbar-nav"
+                  onClick={()=>iframeRefs.current[sess.id]?.contentWindow?.history.back()}
+                  title="Back">‹</button>
+                <button className="sbar-nav"
+                  onClick={()=>iframeRefs.current[sess.id]?.contentWindow?.history.forward()}
+                  title="Forward">›</button>
+
+                <form className="sbar-form"
+                  onSubmit={e=>handleSessionAddressSubmit(e,sess.id)}>
+                  <div className="sbar-input-wrap">
+                    {sess.useProxy
+                      ? <span className="sbar-badge" style={{background:sess.color+'22',color:sess.color}}>proxy</span>
+                      : <span className="sbar-lock">🔒</span>
+                    }
+                    <input
+                      className="sbar-input"
+                      value={sess.addressBar}
+                      onChange={e=>dispatch({type:'ADDRESS',id:sess.id,val:e.target.value})}
+                      placeholder="Enter URL or search…"
+                      spellCheck={false} autoCapitalize="off" autoCorrect="off"
+                      onFocus={e=>e.target.select()}
+                    />
+                    <button type="submit" className="sbar-go" style={{background:sess.color}}>→</button>
+                  </div>
+                </form>
+
+                <button className="sbar-nav"
+                  onClick={()=>{dispatch({type:'STATUS',id:sess.id,s:'loading'});iframeRefs.current[sess.id]?.contentWindow?.location.reload();}}
+                  title="Reload">↻</button>
+
+                {/* Session color chip */}
+                <span className="sbar-chip" style={{background:sess.color+'22',color:sess.color,borderColor:sess.color+'55'}}>
+                  {sess.name}
+                </span>
+              </div>
+
+              {/* ── NEW TAB PAGE ── */}
+              {sess.status==='newtab' && (
+                <NewTabPage
+                  sess={sess}
+                  onNavigate={(url)=>navigateSession(sess.id, url)}
+                  onAddressChange={(val)=>dispatch({type:'ADDRESS',id:sess.id,val})}
+                />
               )}
 
-              {/* Loading overlay */}
-              {sess.status === 'loading' && (
-                <div className={s.overlay}>
-                  <div className={s.spinner} style={{ borderTopColor: sess.color }} />
-                  <span className={s.overlayText}>Loading {sess.name}…</span>
-                  <span className={s.overlayUrl}>{truncateUrl(sess.targetUrl, 50)}</span>
+              {/* ── LOADING OVERLAY ── */}
+              {sess.status==='loading' && (
+                <div className="overlay">
+                  <div className="ov-spinner" style={{borderTopColor:sess.color}}/>
+                  <span className="ov-text">Loading <b style={{color:sess.color}}>{sess.name}</b>…</span>
+                  <span className="ov-url">{sess.displayUrl}</span>
                 </div>
               )}
 
-              {/* Error overlay */}
-              {sess.status === 'error' && (
-                <div className={s.overlay}>
-                  <span className={s.overlayIcon}>⚠</span>
-                  <span className={s.overlayText}>Embedding blocked</span>
-                  <span className={s.overlayUrl}>{sess.targetUrl}</span>
-                  <a href={sess.targetUrl} target="_blank" rel="noopener noreferrer" className={s.externalLink}>
-                    Open in new tab ↗
-                  </a>
-                </div>
+              {/* ── ERROR PAGE ── */}
+              {sess.status==='error' && (
+                <ErrorPage
+                  sess={sess}
+                  onRetryProxy={()=>retryWithProxy(sess.id)}
+                  onNavigate={(url)=>navigateSession(sess.id,url)}
+                />
               )}
 
-              <iframe
-                ref={el => { iframeRefs.current[sess.id] = el; }}
-                key={sess.proxyUrl} // remount on refresh
-                src={sess.proxyUrl}
-                className={s.iframe}
-                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
-                onLoad={() => dispatch({ type: 'SET_STATUS', id: sess.id, status: 'loaded' })}
-                onError={() => dispatch({ type: 'SET_STATUS', id: sess.id, status: 'error' })}
-                title={`Session: ${sess.name}`}
-              />
+              {/* ── IFRAME ── */}
+              {sess.status!=='newtab' && (
+                <iframe
+                  key={sess.proxyUrl}
+                  ref={el=>{iframeRefs.current[sess.id]=el;}}
+                  src={sess.proxyUrl}
+                  className="iframe"
+                  style={{display: sess.status==='ready' ? 'block' : 'none'}}
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-presentation allow-downloads allow-modals"
+                  allow="autoplay; fullscreen; picture-in-picture; clipboard-write; encrypted-media; geolocation"
+                  onLoad={()=>dispatch({type:'STATUS',id:sess.id,s:'ready'})}
+                  onError={()=>dispatch({type:'STATUS',id:sess.id,s:'error'})}
+                  title={sess.name}
+                />
+              )}
             </div>
           ))}
         </main>
 
-        {/* ══ STATUS BAR ══════════════════════════════════════════════════ */}
-        <footer className={s.statusBar}>
-          <div className={s.statusLeft}>
-            <IcoSessions />
-            <span>{sessions.length} session{sessions.length !== 1 ? 's' : ''}</span>
-            {loadingCount > 0 && (
-              <span className={s.loadingBadge}>
-                <span className={s.pulseDot} />
-                {loadingCount} loading
-              </span>
-            )}
-            {sessions.filter(s => s.pinned).length > 0 && (
-              <span className={s.pinnedBadge}>
-                {sessions.filter(s => s.pinned).length} pinned
-              </span>
-            )}
-          </div>
-          <div className={s.statusRight}>
-            <span className={s.isolationBadge}>
-              🔒 localStorage · sessionStorage · IndexedDB isolated per session
-            </span>
-          </div>
-        </footer>
+        {/* ══ MOBILE BOTTOM NAV ═══════════════════════════════════════════ */}
+        {isMobile && sessions.length>0 && (
+          <nav className="bottom-nav">
+            <button className="bn-btn" onClick={()=>iframeRefs.current[activeId??'']?.contentWindow?.history.back()}>
+              <IconBack/>
+            </button>
+            <button className="bn-btn" onClick={()=>iframeRefs.current[activeId??'']?.contentWindow?.history.forward()}>
+              <IconFwd/>
+            </button>
+            <button className="bn-btn" onClick={()=>{if(activeId){dispatch({type:'STATUS',id:activeId,s:'loading'});iframeRefs.current[activeId]?.contentWindow?.location.reload();}}}>
+              <IconReload/>
+            </button>
+            <button className="bn-btn" onClick={addNewTab}><IconPlus/></button>
+            <button className={`bn-btn ${showDrawer?'bn-btn-on':''}`}
+              onClick={()=>{setShowDrawer(p=>!p);setShowLauncher(false);}}>
+              <IconSessions/>
+              <span className="bn-badge">{sessions.length}</span>
+            </button>
+          </nav>
+        )}
 
-        {/* ══ CONTEXT MENU ══════════════════════════════════════════════ */}
-        {contextMenu && (() => {
-          const sess = sessions.find(s => s.id === contextMenu.id);
-          if (!sess) return null;
+        {/* ══ CONTEXT MENU ════════════════════════════════════════════════ */}
+        {contextMenu && (()=>{
+          const sess = sessions.find(s=>s.id===contextMenu.id);
+          if(!sess) return null;
           return (
-            <div
-              className={s.contextMenu}
-              style={{ left: contextMenu.x, top: contextMenu.y }}
-              onClick={e => e.stopPropagation()}
-            >
-              <button onClick={() => { startRename(contextMenu.id); setContextMenu(null); }}>
-                <IcoPencil /> Rename
+            <div className="ctx" style={{left:contextMenu.x, top:contextMenu.y}}
+              onClick={e=>e.stopPropagation()}>
+              <button className="ctx-item" onClick={()=>startRename(contextMenu.id)}>✎ Rename</button>
+              <button className="ctx-item" onClick={()=>{dispatch({type:'PIN',id:contextMenu.id});setContextMenu(null);}}>
+                {sess.pinned?'📌 Unpin':'📌 Pin'}
               </button>
-              <button onClick={() => { dispatch({ type: 'REFRESH', id: contextMenu.id }); setContextMenu(null); }}>
-                <IcoRefresh /> Refresh
+              <button className="ctx-item" onClick={()=>{
+                const dupe = makeSession(sess.url,sessions.length,sess.name+' (copy)',sess.useProxy);
+                dispatch({type:'ADD_ONE',session:dupe}); setContextMenu(null);
+              }}>⧉ Duplicate</button>
+              <button className="ctx-item" onClick={()=>{retryWithProxy(contextMenu.id);setContextMenu(null);}}>
+                🔀 Load via proxy
               </button>
-              <button onClick={() => { duplicateSession(contextMenu.id); setContextMenu(null); }}>
-                <IcoCopy /> Duplicate session
-              </button>
-              <button onClick={() => { dispatch({ type: 'PIN', id: contextMenu.id }); setContextMenu(null); }}>
-                {sess.pinned ? '📌 Unpin' : '📌 Pin'}
-              </button>
-              <div className={s.ctxDivider} />
-              <button onClick={() => window.open(sess.targetUrl, '_blank')}>
-                <IcoExternal /> Open in new tab
-              </button>
+              <div className="ctx-sep"/>
               {!sess.pinned && (
-                <>
-                  <div className={s.ctxDivider} />
-                  <button className={s.ctxDanger} onClick={() => { dispatch({ type: 'CLOSE', id: contextMenu.id }); setContextMenu(null); }}>
-                    × Close session
-                  </button>
-                </>
+                <button className="ctx-item ctx-danger"
+                  onClick={()=>{dispatch({type:'CLOSE',id:contextMenu.id});setContextMenu(null);}}>
+                  ✕ Close
+                </button>
               )}
             </div>
           );
         })()}
+
       </div>
+
+      {/* ══ STYLES ══════════════════════════════════════════════════════ */}
+      <style jsx global>{`
+        .root{display:flex;flex-direction:column;height:100dvh;height:100vh;overflow:hidden;background:var(--bg);}
+
+        /* TOPBAR */
+        .topbar{display:flex;align-items:center;gap:8px;padding:7px 10px;background:var(--s1);border-bottom:1px solid var(--border);flex-shrink:0;height:50px;}
+        .brand{display:flex;align-items:center;gap:7px;flex-shrink:0;}
+        .brand-dots{display:flex;gap:3px;}
+        .brand-dots span{width:8px;height:8px;border-radius:50%;display:block;}
+        .brand-name{font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:.06em;white-space:nowrap;}
+
+        .global-form{flex:1;min-width:0;}
+        .global-bar{display:flex;align-items:center;background:var(--s2);border:1.5px solid var(--border);border-radius:22px;padding:0 5px 0 11px;gap:6px;height:36px;transition:border-color .15s,box-shadow .15s;}
+        .global-bar:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--glow);}
+        .bar-favicon{width:15px;height:15px;border-radius:3px;flex-shrink:0;}
+        .bar-icon{font-size:12px;flex-shrink:0;}
+        .global-input{flex:1;background:none;border:none;outline:none;font-family:var(--mono);font-size:12px;color:var(--text);min-width:0;}
+        .global-input::placeholder{color:var(--text3);}
+        .bar-clear{color:var(--text3);font-size:11px;padding:2px 4px;border-radius:4px;transition:color .1s;}
+        .bar-clear:hover{color:var(--text2);}
+        .bar-go{background:var(--accent);border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px;flex-shrink:0;transition:background .15s,transform .1s;}
+        .bar-go:hover{background:var(--accent-h);transform:scale(1.06);}
+        .bar-go:active{transform:scale(.94);}
+
+        .topbar-right{display:flex;align-items:center;gap:5px;flex-shrink:0;}
+        .tb-btn{display:flex;align-items:center;gap:4px;background:var(--s2);border:1.5px solid var(--border);border-radius:8px;color:var(--text2);font-size:12px;font-weight:500;padding:5px 9px;transition:all .15s;white-space:nowrap;position:relative;}
+        .tb-btn svg{width:15px;height:15px;flex-shrink:0;}
+        .tb-btn:hover,.tb-btn-active{border-color:var(--accent);color:var(--accent);background:var(--glow);}
+        .tb-badge{position:absolute;top:-6px;right:-6px;background:var(--accent);color:#fff;font-size:9px;font-weight:700;width:16px;height:16px;border-radius:50%;display:flex;align-items:center;justify-content:center;border:1.5px solid var(--s1);}
+
+        /* LAUNCHER PANEL */
+        .launcher-panel{background:var(--s1);border-bottom:1px solid var(--border);flex-shrink:0;animation:fadeUp .15s ease;}
+        .lp-inner{padding:12px 14px;display:flex;flex-direction:column;gap:10px;max-width:900px;margin:0 auto;}
+        .lp-title{font-size:11px;color:var(--text2);font-weight:500;}
+        .lp-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+        .lp-label{font-size:12px;color:var(--text2);white-space:nowrap;}
+        .stepper{display:flex;align-items:center;background:var(--s2);border:1px solid var(--border);border-radius:6px;overflow:hidden;}
+        .stepper button{color:var(--text2);padding:4px 10px;font-size:15px;transition:background .1s,color .1s;}
+        .stepper button:hover{background:var(--s3);color:var(--text);}
+        .stepper span{font-family:var(--mono);font-size:13px;font-weight:600;color:var(--text);min-width:24px;text-align:center;}
+        .lp-launch{background:var(--accent);border-radius:8px;color:#fff;font-size:13px;font-weight:600;padding:7px 16px;transition:all .15s;box-shadow:0 2px 12px rgba(99,102,241,.3);white-space:nowrap;}
+        .lp-launch:hover{background:var(--accent-h);box-shadow:0 4px 20px rgba(99,102,241,.45);transform:translateY(-1px);}
+        .lp-launch:active{transform:none;}
+        .quick-chips{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding-bottom:2px;}
+        .quick-chips::-webkit-scrollbar{display:none;}
+        .quick-chip{display:flex;align-items:center;gap:5px;background:var(--s2);border:1px solid var(--border);border-radius:20px;color:var(--text2);font-size:12px;padding:5px 11px;white-space:nowrap;flex-shrink:0;transition:all .1s;}
+        .quick-chip:hover{border-color:var(--accent);color:var(--text);background:var(--s3);}
+
+        /* TABSTRIP */
+        .tabstrip{background:var(--s1);border-bottom:1px solid var(--border);flex-shrink:0;display:flex;flex-direction:column;}
+        .tab-list{display:flex;align-items:center;gap:2px;padding:4px 6px;overflow-x:auto;scrollbar-width:none;}
+        .tab-list::-webkit-scrollbar{display:none;}
+        .tab{display:flex;align-items:center;gap:5px;padding:5px 8px;border:1.5px solid transparent;border-radius:7px;color:var(--text2);font-size:12px;font-weight:500;white-space:nowrap;flex-shrink:0;transition:all .1s;cursor:pointer;max-width:150px;}
+        .tab:hover{background:var(--s2);color:var(--text);}
+        .tab-on{background:var(--s2);border-color:color-mix(in srgb,var(--c) 50%,transparent);color:var(--text);}
+        .tab-favicon{width:14px;height:14px;border-radius:3px;flex-shrink:0;}
+        .tab-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;}
+        .tab-label{overflow:hidden;text-overflow:ellipsis;font-family:var(--mono);font-size:11px;}
+        .tab-rename{background:var(--s3);border:1px solid var(--accent);border-radius:3px;color:var(--text);font-family:var(--mono);font-size:11px;padding:1px 4px;outline:none;width:75px;}
+        .tab-spin{width:10px;height:10px;border:1.5px solid var(--border);border-radius:50%;animation:spin .7s linear infinite;flex-shrink:0;}
+        .tab-pin{font-size:9px;flex-shrink:0;}
+        .tab-x{color:var(--text3);font-size:11px;padding:0 1px;border-radius:3px;margin-left:2px;flex-shrink:0;line-height:1;transition:color .1s,background .1s;}
+        .tab-x:hover{color:var(--red);background:rgba(239,68,68,.12);}
+        .tab-new{font-size:18px;color:var(--text3);padding:0 8px;border-radius:6px;flex-shrink:0;transition:color .1s,background .1s;line-height:28px;}
+        .tab-new:hover{color:var(--accent);background:var(--glow);}
+        .tab-progress{height:2px;background:var(--accent);animation:slidebar .4s ease;transform-origin:left;}
+
+        /* DRAWER */
+        .drawer{background:var(--s1);border-bottom:1px solid var(--border);flex-shrink:0;max-height:52vh;display:flex;flex-direction:column;animation:fadeUp .15s ease;overflow:hidden;}
+        .drawer-head{display:flex;align-items:center;justify-content:space-between;padding:9px 14px;border-bottom:1px solid var(--border);flex-shrink:0;}
+        .drawer-title{font-size:13px;font-weight:600;}
+        .drawer-close-all{background:none;border:1px solid var(--border);border-radius:6px;font-size:12px;padding:4px 10px;color:var(--text2);transition:all .1s;}
+        .drawer-close-all:hover{border-color:var(--red);color:var(--red);background:rgba(239,68,68,.1);}
+        .drawer-x{color:var(--text2);font-size:16px;padding:4px 8px;border-radius:6px;transition:color .1s;}
+        .drawer-x:hover{color:var(--text);}
+        .drawer-body{overflow-y:auto;flex:1;}
+        .drawer-row{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--border);border-left:3px solid transparent;cursor:pointer;transition:background .1s;gap:8px;}
+        .drawer-row:hover,.drawer-row-on{background:var(--s2);}
+        .drawer-row-left{display:flex;align-items:center;gap:10px;min-width:0;}
+        .drawer-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0;}
+        .drawer-info{display:flex;flex-direction:column;gap:2px;min-width:0;}
+        .drawer-name{font-size:13px;font-weight:600;font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .drawer-url{font-size:11px;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+        .drawer-row-right{display:flex;align-items:center;gap:3px;flex-shrink:0;}
+        .drawer-spin{width:14px;height:14px;border:2px solid var(--border);border-radius:50%;animation:spin .7s linear infinite;}
+        .dr-btn{color:var(--text2);font-size:14px;padding:4px 6px;border-radius:5px;transition:color .1s,background .1s;}
+        .dr-btn:hover{color:var(--text);background:var(--s3);}
+        .dr-btn-danger:hover{color:var(--red);background:rgba(239,68,68,.12);}
+
+        /* VIEWPORT */
+        .viewport{flex:1;min-height:0;overflow:hidden;background:var(--bg);position:relative;}
+        .frame{flex-direction:column;height:100%;}
+
+        /* SESSION BAR */
+        .session-bar{display:flex;align-items:center;gap:5px;padding:5px 8px;background:var(--s1);border-bottom:2px solid;flex-shrink:0;}
+        .sbar-nav{color:var(--text3);font-size:20px;padding:0 6px;border-radius:6px;line-height:1;transition:color .1s,background .1s;flex-shrink:0;}
+        .sbar-nav:hover{color:var(--text);background:var(--s2);}
+        .sbar-form{flex:1;min-width:0;}
+        .sbar-input-wrap{display:flex;align-items:center;background:var(--s2);border:1px solid var(--border);border-radius:18px;padding:0 4px 0 10px;gap:6px;height:30px;transition:border-color .15s,box-shadow .15s;}
+        .sbar-input-wrap:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px var(--glow);}
+        .sbar-lock{font-size:11px;flex-shrink:0;}
+        .sbar-badge{font-family:var(--mono);font-size:9px;font-weight:600;padding:1px 6px;border-radius:10px;border:1px solid;flex-shrink:0;white-space:nowrap;}
+        .sbar-input{flex:1;background:none;border:none;outline:none;font-family:var(--mono);font-size:11px;color:var(--text);min-width:0;}
+        .sbar-input::placeholder{color:var(--text3);}
+        .sbar-go{border-radius:50%;width:22px;height:22px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:12px;flex-shrink:0;transition:transform .1s,filter .1s;}
+        .sbar-go:hover{filter:brightness(1.15);transform:scale(1.08);}
+        .sbar-chip{font-family:var(--mono);font-size:9px;font-weight:600;padding:2px 8px;border-radius:10px;border:1px solid;flex-shrink:0;white-space:nowrap;}
+
+        /* OVERLAY */
+        .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:var(--bg);z-index:5;padding:24px;text-align:center;}
+        .ov-spinner{width:36px;height:36px;border:3px solid var(--border);border-radius:50%;animation:spin .8s linear infinite;}
+        .ov-text{font-size:14px;color:var(--text2);}
+        .ov-url{font-family:var(--mono);font-size:11px;color:var(--text3);}
+
+        /* IFRAME */
+        .iframe{width:100%;height:100%;border:none;background:#fff;display:block;flex:1;}
+
+        /* BOTTOM NAV */
+        .bottom-nav{display:flex;align-items:center;justify-content:space-around;background:var(--s1);border-top:1px solid var(--border);padding:6px 4px env(safe-area-inset-bottom,6px);flex-shrink:0;}
+        .bn-btn{display:flex;align-items:center;justify-content:center;color:var(--text2);padding:8px 16px;border-radius:8px;transition:all .1s;position:relative;}
+        .bn-btn svg{width:20px;height:20px;}
+        .bn-btn:hover,.bn-btn-on{color:var(--accent);background:var(--glow);}
+        .bn-badge{position:absolute;top:2px;right:6px;background:var(--accent);color:#fff;font-size:8px;font-weight:700;width:14px;height:14px;border-radius:50%;display:flex;align-items:center;justify-content:center;}
+
+        /* CONTEXT MENU */
+        .ctx{position:fixed;z-index:999;background:var(--s2);border:1px solid var(--border);border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,.5);padding:4px;min-width:180px;animation:scaleIn .12s ease;}
+        .ctx-item{display:flex;align-items:center;gap:8px;width:100%;color:var(--text);font-size:13px;padding:8px 11px;border-radius:6px;cursor:pointer;transition:background .1s;text-align:left;}
+        .ctx-item:hover{background:var(--border);}
+        .ctx-sep{height:1px;background:var(--border);margin:3px 7px;}
+        .ctx-danger{color:var(--red)!important;}
+        .ctx-danger:hover{background:rgba(239,68,68,.12)!important;}
+      `}</style>
     </>
   );
 }
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── New Tab Page ─────────────────────────────────────────────────────────────
 
-function truncateUrl(url: string, max: number) {
-  try {
-    const u = new URL(url);
-    const short = u.hostname + (u.pathname !== '/' ? u.pathname : '');
-    return short.length > max ? short.slice(0, max) + '…' : short;
-  } catch {
-    return url.length > max ? url.slice(0, max) + '…' : url;
-  }
-}
+function NewTabPage({ sess, onNavigate, onAddressChange }:{
+  sess: Session;
+  onNavigate: (url:string)=>void;
+  onAddressChange: (val:string)=>void;
+}) {
+  const [input, setInput] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
 
-function EmptyState() {
+  useEffect(()=>{ setTimeout(()=>inputRef.current?.focus(), 100); },[]);
+
+  const go = (e:React.FormEvent)=>{
+    e.preventDefault();
+    const url = input.trim();
+    if(!url) return;
+    onAddressChange(url);
+    onNavigate(url);
+  };
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', gap: 16, color: 'var(--muted)', fontSize: 14 }}>
-      <svg width="56" height="56" viewBox="0 0 56 56" fill="none">
-        <rect x="4" y="10" width="48" height="36" rx="4" stroke="currentColor" strokeWidth="2" opacity=".4" />
-        <path d="M4 18h48" stroke="currentColor" strokeWidth="2" opacity=".4" />
-        <circle cx="12" cy="14" r="2" fill="currentColor" opacity=".4" />
-        <circle cx="20" cy="14" r="2" fill="currentColor" opacity=".4" />
-        <circle cx="28" cy="14" r="2" fill="currentColor" opacity=".4" />
-        <path d="M16 32h24M18 38h18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" opacity=".3" />
-      </svg>
-      <p style={{ opacity: 0.6 }}>Enter a URL above and click <strong>Launch</strong></p>
+    <div style={{flex:1,display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:32,padding:'24px 20px',background:'var(--bg)',overflowY:'auto'}}>
+      {/* Session label */}
+      <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:8}}>
+        <div style={{width:48,height:48,borderRadius:'50%',background:sess.color+'22',border:`2px solid ${sess.color}44`,display:'flex',alignItems:'center',justifyContent:'center'}}>
+          <span style={{width:18,height:18,borderRadius:'50%',background:sess.color,display:'block'}}/>
+        </div>
+        <span style={{fontFamily:'var(--mono)',fontSize:13,color:sess.color,fontWeight:600}}>Session {sess.name}</span>
+        <span style={{fontSize:12,color:'var(--text3)'}}>New Tab</span>
+      </div>
+
+      {/* Search bar */}
+      <form onSubmit={go} style={{width:'100%',maxWidth:520}}>
+        <div style={{display:'flex',alignItems:'center',background:'var(--s2)',border:'1.5px solid var(--border)',borderRadius:28,padding:'0 6px 0 16px',gap:8,height:48,transition:'border-color .15s',boxShadow:'0 2px 20px rgba(0,0,0,.2)'}}>
+          <span style={{fontSize:16}}>🔍</span>
+          <input
+            ref={inputRef}
+            value={input}
+            onChange={e=>{setInput(e.target.value);onAddressChange(e.target.value);}}
+            placeholder="Search or enter URL…"
+            style={{flex:1,background:'none',border:'none',outline:'none',fontFamily:'var(--mono)',fontSize:13,color:'var(--text)'}}
+            spellCheck={false} autoCapitalize="off" autoCorrect="off"
+          />
+          <button type="submit" style={{background:sess.color,border:'none',borderRadius:50,width:36,height:36,display:'flex',alignItems:'center',justifyContent:'center',color:'#fff',fontSize:16,cursor:'pointer',transition:'transform .1s'}}>→</button>
+        </div>
+      </form>
+
+      {/* Quick links */}
+      <div style={{width:'100%',maxWidth:520}}>
+        <p style={{fontSize:11,color:'var(--text3)',fontWeight:600,letterSpacing:'.06em',textTransform:'uppercase',marginBottom:10}}>Quick links</p>
+        <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(90px,1fr))',gap:8}}>
+          {QUICK_LINKS.map(q=>(
+            <button key={q.url}
+              onClick={()=>{ onAddressChange(q.url); onNavigate(q.url); }}
+              style={{display:'flex',flexDirection:'column',alignItems:'center',gap:6,background:'var(--s1)',border:'1.5px solid var(--border)',borderRadius:12,padding:'12px 8px',color:'var(--text2)',fontSize:12,fontWeight:500,transition:'all .15s',cursor:'pointer'}}
+              onMouseEnter={e=>{(e.currentTarget as HTMLElement).style.borderColor=sess.color;(e.currentTarget as HTMLElement).style.color='var(--text)';}}
+              onMouseLeave={e=>{(e.currentTarget as HTMLElement).style.borderColor='var(--border)';(e.currentTarget as HTMLElement).style.color='var(--text2)';}}
+            >
+              <span style={{fontSize:22}}>{q.icon}</span>
+              <span>{q.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
 
-// ─── Icons ───────────────────────────────────────────────────────────────────
+// ─── Error Page ───────────────────────────────────────────────────────────────
 
-const ico = (children: React.ReactNode, vb = '0 0 16 16') => (
-  <svg viewBox={vb} fill="none" style={{ width: 14, height: 14, display: 'block' }}>{children}</svg>
-);
+function ErrorPage({ sess, onRetryProxy, onNavigate }:{
+  sess: Session;
+  onRetryProxy: ()=>void;
+  onNavigate: (url:string)=>void;
+}) {
+  return (
+    <div style={{flex:1,display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:16,padding:32,background:'var(--bg)',textAlign:'center'}}>
+      <span style={{fontSize:48}}>⚠️</span>
+      <h3 style={{fontSize:18,fontWeight:700,color:'var(--text)'}}>Couldn&apos;t load this page</h3>
+      <p style={{fontSize:13,color:'var(--text2)',maxWidth:380,lineHeight:1.6}}>
+        This site may have blocked embedding. Try loading it through our proxy — it strips the blocking headers.
+      </p>
+      <span style={{fontFamily:'var(--mono)',fontSize:11,color:'var(--text3)'}}>{sess.url}</span>
 
-const ArrowRight = () => ico(<path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />);
-const IcoPlus = () => ico(<path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />);
-const IcoRefresh = () => ico(<><path d="M13 3.5A6 6 0 112.5 9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /><path d="M13 7V3.5H9.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></>);
-const IcoExternal = () => ico(<><path d="M7 3H3v10h10V9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" /><path d="M10 3h3v3M13 3L7 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></>);
-const IcoDots = () => ico(<><circle cx="4" cy="8" r="1.2" fill="currentColor" /><circle cx="8" cy="8" r="1.2" fill="currentColor" /><circle cx="12" cy="8" r="1.2" fill="currentColor" /></>);
-const IcoPencil = () => ico(<><path d="M11 2.5l2.5 2.5L5 13.5H2.5V11L11 2.5z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" /></>);
-const IcoCopy = () => ico(<><rect x="5" y="5" width="8" height="8" rx="1" stroke="currentColor" strokeWidth="1.3" /><path d="M3 11V3h8" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" /></>);
-const IcoLaunch = () => ico(<><circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.4" /><path d="M8 5.5v5M5.5 8h5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" /></>);
-const IcoTabs = () => ico(<><rect x="1" y="5" width="14" height="10" rx="1" stroke="currentColor" strokeWidth="1.3" /><path d="M1 8h4V5H2a1 1 0 00-1 1v2z" fill="currentColor" opacity=".5" /><path d="M5 8h5V5H5v3z" stroke="currentColor" strokeWidth="1.3" /></>);
-const IcoGrid = () => ico(<><rect x="1" y="1" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.3" /><rect x="9" y="1" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.3" /><rect x="1" y="9" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.3" /><rect x="9" y="9" width="6" height="6" rx="1" stroke="currentColor" strokeWidth="1.3" /></>);
-const IcoSplit = () => ico(<><rect x="1" y="1" width="6" height="14" rx="1" stroke="currentColor" strokeWidth="1.3" /><rect x="9" y="1" width="6" height="14" rx="1" stroke="currentColor" strokeWidth="1.3" /></>);
-const IcoSessions = () => ico(<><rect x="1" y="3" width="6" height="10" rx="1" stroke="currentColor" strokeWidth="1.2" /><rect x="9" y="3" width="6" height="10" rx="1" stroke="currentColor" strokeWidth="1.2" /></>);
+      <div style={{display:'flex',gap:10,flexWrap:'wrap',justifyContent:'center',marginTop:8}}>
+        <button onClick={onRetryProxy} style={{background:sess.color,border:'none',borderRadius:9,color:'#fff',fontSize:13,fontWeight:600,padding:'10px 20px',cursor:'pointer',transition:'all .15s',boxShadow:`0 2px 12px ${sess.color}44`}}>
+          🔀 Retry with Proxy
+        </button>
+        <button onClick={()=>onNavigate('https://google.com')} style={{background:'var(--s2)',border:'1px solid var(--border)',borderRadius:9,color:'var(--text2)',fontSize:13,padding:'10px 20px',cursor:'pointer',transition:'all .15s'}}>
+          ← Go Home
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Home Screen ──────────────────────────────────────────────────────────────
+
+function HomeScreen({ onLaunch, onNewTab, setInput, focusInput }:{
+  onLaunch:(url:string,count:number)=>void;
+  onNewTab:()=>void;
+  setInput:(v:string)=>void;
+  focusInput:()=>void;
+}) {
+  return (
+    <div style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',height:'100%',gap:36,padding:'24px 20px',background:'var(--bg)',overflowY:'auto'}}>
+
+      <div style={{textAlign:'center',display:'flex',flexDirection:'column',alignItems:'center',gap:12}}>
+        <div style={{display:'flex',gap:5,marginBottom:4}}>
+          {COLORS.slice(0,6).map((c,i)=><div key={i} style={{width:9,height:9,borderRadius:'50%',background:c}}/>)}
+        </div>
+        <h1 style={{fontSize:'clamp(20px,5vw,30px)',fontWeight:700,letterSpacing:'-.02em'}}>MultiSession Browser</h1>
+        <p style={{fontSize:13,color:'var(--text2)',maxWidth:400,lineHeight:1.7}}>
+          Open any website in multiple completely isolated sessions.<br/>
+          Each session has its own cookies, storage, and login state.
+        </p>
+      </div>
+
+      <div style={{width:'100%',maxWidth:500}}>
+        <p style={{fontSize:11,color:'var(--text3)',fontWeight:600,letterSpacing:'.06em',textTransform:'uppercase',marginBottom:10}}>Quick launch (2 sessions)</p>
+        <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(100px,1fr))',gap:8}}>
+          {QUICK_LINKS.map(q=>(
+            <button key={q.url} onClick={()=>onLaunch(q.url,2)}
+              style={{display:'flex',flexDirection:'column',alignItems:'center',gap:6,background:'var(--s1)',border:'1.5px solid var(--border)',borderRadius:12,padding:'14px 8px',color:'var(--text2)',fontSize:12,fontWeight:500,transition:'all .15s',cursor:'pointer'}}
+              onMouseEnter={e=>{(e.currentTarget as HTMLElement).style.borderColor='var(--accent)';(e.currentTarget as HTMLElement).style.color='var(--text)';}}
+              onMouseLeave={e=>{(e.currentTarget as HTMLElement).style.borderColor='var(--border)';(e.currentTarget as HTMLElement).style.color='var(--text2)';}}
+            >
+              <span style={{fontSize:24}}>{q.icon}</span>
+              <span>{q.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{display:'flex',gap:10,flexWrap:'wrap',justifyContent:'center'}}>
+        <button onClick={onNewTab}
+          style={{background:'var(--s1)',border:'1.5px solid var(--border)',borderRadius:10,color:'var(--text2)',fontSize:13,fontWeight:500,padding:'10px 22px',cursor:'pointer',transition:'all .15s'}}
+          onMouseEnter={e=>{(e.currentTarget as HTMLElement).style.borderColor='var(--accent)';}}
+          onMouseLeave={e=>{(e.currentTarget as HTMLElement).style.borderColor='var(--border)';}}
+        >+ New Tab</button>
+        <button onClick={()=>{setInput('');focusInput();}}
+          style={{background:'var(--accent)',border:'none',borderRadius:10,color:'#fff',fontSize:13,fontWeight:600,padding:'10px 22px',cursor:'pointer',transition:'all .15s',boxShadow:'0 4px 20px rgba(99,102,241,.35)'}}>
+          Multi-Session Launch →
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Icons ────────────────────────────────────────────────────────────────────
+
+const svg = (d: React.ReactNode) => <svg viewBox="0 0 20 20" fill="none">{d}</svg>;
+
+const IconPlus     = () => svg(<><circle cx="10" cy="10" r="8.5" stroke="currentColor" strokeWidth="1.5"/><path d="M10 6.5v7M6.5 10h7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></>);
+const IconMulti    = () => svg(<><rect x="2" y="4" width="7" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.5"/><rect x="11" y="4" width="7" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.5"/></>);
+const IconSessions = () => svg(<><rect x="2" y="3" width="6" height="14" rx="1" stroke="currentColor" strokeWidth="1.4"/><rect x="10" y="3" width="3" height="6" rx="1" stroke="currentColor" strokeWidth="1.4"/><rect x="15" y="3" width="3" height="6" rx="1" stroke="currentColor" strokeWidth="1.4"/><rect x="10" y="11" width="8" height="6" rx="1" stroke="currentColor" strokeWidth="1.4"/></>);
+const IconBack     = () => svg(<path d="M12 5L7 10l5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>);
+const IconFwd      = () => svg(<path d="M8 5l5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>);
+const IconReload   = () => svg(<><path d="M16 10a6 6 0 11-2-4.47" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/><path d="M16 5.5V10h-4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/></>);
